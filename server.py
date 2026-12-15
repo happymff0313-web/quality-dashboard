@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-在线质量仪表盘 V1.0 - 后端服务
+在线质量仪表盘 V1.1 - 后端服务
 集成 GitLab API + 禅道 API + MySQL
 """
 
