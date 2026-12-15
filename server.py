@@ -9,6 +9,8 @@ import os
 import json
 import time
 import logging
+import threading
+import concurrent.futures
 from datetime import datetime, timedelta
 from functools import wraps
 
@@ -23,13 +25,23 @@ from flask_cors import CORS
 # MOCK_MODE 已废弃，强制使用真实数据
 # MOCK_MODE = os.getenv("MOCK_MODE", "false").lower() == "true"
 
-# Gitea 配置
+# Gitea 配置（middleware / PC 仓库仍托管在 Gitea）
 GITEA_URL = "http://192.168.10.215:3001"
-GITEA_PROJECT = "RobotController_V2/robot-controller_v2"
 GITEA_PROJECT_MIDDLEWARE = "FiveAges_Software/middleware_ws"
 GITEA_PROJECT_PC = "FiveAges_Software/RobotSoftware_PC"
 GITEA_USER = "mengfeifei@five-ages.com"
 GITEA_PASS = "Mff523174!"
+
+# 云效 Codeup 配置（原 RobotController_V2 仓库已迁移至云效 Codeup）
+CODEUP_URL = "https://fiveages-cn-beijing.devops.aliyuncs.com"
+CODEUP_PROJECT = "software-team/software-team"                   # 仓库全路径（API 路径，SSH 地址里的 codeup/ 为固定前缀不参与）
+CODEUP_REPOSITORY_ID = "software-team%2Fsoftware-team"          # URL 编码路径（也可填数字仓库 ID）
+CODEUP_ORG_ID = ""                                              # Region 站留空；中心站填写组织 ID
+CODEUP_TOKEN = os.getenv("CODEUP_TOKEN", "pt-D3rOeP5a1L2TJb0NXyfYRdIv_081482f0-3911-4d14-a339-fdeecce06148")  # 云效个人访问令牌（请求头 x-yunxiao-token）
+CODEUP_DEFAULT_BRANCH = "main"                                  # 新仓库默认分支
+CODEUP_FETCH_STATS = True                                       # 列表接口不返回增删行数，是否按需调详情接口补齐
+CODEUP_STATS_WORKERS = 8                                        # 补齐 stats 的并发线程数
+CODEUP_STATS_MAX = 200                                          # 单次最多补齐条数（避免大时间范围过慢）
 
 # 禅道配置（直接使用数据库）
 # ZENTAO_URL 已废弃，禅道数据仅通过 MySQL 获取
@@ -37,7 +49,7 @@ GITEA_PASS = "Mff523174!"
 
 # MySQL 配置（禅道数据库）
 DB_CONFIG = {
-    "host": "192.168.10.31",
+    "host": "192.168.110.230",
     "port": 3306,
     "user": "root",
     "password": "123456",
@@ -82,76 +94,196 @@ def retry_on_fail(max_retries=3, delay=2):
     return decorator
 
 
-class GiteaClient:
-    """Gitea API 客户端 - RobotController_V2 仓库"""
+# 云效 commit 行数统计缓存（sha -> stats），列表接口不返回 stats，按需调详情接口补齐
+_CODEUP_STATS_CACHE = {}
+
+
+class CodeupClient:
+    """云效 Codeup OpenAPI 客户端 - software-team 仓库（原 RobotController_V2）"""
     def __init__(self):
-        self.base_url = GITEA_URL
+        self.base_url = CODEUP_URL.rstrip("/")
         self.session = requests.Session()
-        self.session.auth = (GITEA_USER, GITEA_PASS)
-        self.session.headers.update({"Content-Type": "application/json"})
-        self._project_id = None
+        self.session.headers.update({
+            "Content-Type": "application/json",
+            "x-yunxiao-token": CODEUP_TOKEN,
+        })
 
-    def _get_project_id(self):
-        """获取项目ID（Gitea API v1）"""
-        if self._project_id:
-            return self._project_id
-        try:
-            resp = self.session.get(
-                f"{self.base_url}/api/v1/repos/{GITEA_PROJECT}",
-                timeout=10
-            )
-            if resp.status_code == 200:
-                data = resp.json()
-                self._project_id = data.get("id") or data.get("owner", {}).get("id")
-                logger.info(f"获取 Gitea 项目 ID 成功: {self._project_id}")
-                return self._project_id
-            logger.warning(f"获取 Gitea 项目失败: {resp.status_code} {resp.text[:200]}")
-        except Exception as e:
-            logger.warning(f"获取 Gitea 项目异常: {e}")
-        return None
+    def _commits_url(self):
+        """构建提交列表接口地址（中心站需带 organizationId，Region 站不带）"""
+        if CODEUP_ORG_ID:
+            return (f"{self.base_url}/oapi/v1/codeup/organizations/{CODEUP_ORG_ID}"
+                    f"/repositories/{CODEUP_REPOSITORY_ID}/commits")
+        return f"{self.base_url}/oapi/v1/codeup/repositories/{CODEUP_REPOSITORY_ID}/commits"
 
-    @retry_on_fail()
-    def get_commits(self, branch="main"):
-        """获取 commit 列表（Gitea API v1）- 支持分页获取所有 commits"""
-        pid = self._get_project_id()
-        if not pid:
-            raise Exception("无法获取项目ID，请检查 GITEA_PROJECT 配置")
-        
-        # Gitea API limit 最大为 50，需要分页获取
-        all_commits = []
+    @staticmethod
+    def _normalize_commit(c):
+        """把云效 commit 结构映射为原 Gitea 风格结构，保持下游聚合逻辑不变"""
+        sha = c.get("id") or c.get("sha", "")
+        msg = c.get("message", "") or ""
+        author_name = c.get("authorName") or c.get("committerName") or ""
+        author_email = c.get("authorEmail") or c.get("committerEmail") or ""
+        committed = c.get("committedDate") or c.get("authoredDate") or ""
+        authored = c.get("authoredDate") or committed
+        stats = c.get("stats") or {}
+        web_url = c.get("webUrl") or ""
+        return {
+            "id": sha,
+            "sha": sha,
+            "shortId": c.get("shortId", ""),
+            "message": msg,
+            "title": c.get("title", "") or msg.split("\n")[0],
+            # 兼容下游对嵌套 commit 结构的读取
+            "commit": {
+                "message": msg,
+                "author": {"name": author_name, "email": author_email},
+                "stats": stats,
+            },
+            "author": {"name": author_name, "email": author_email, "login": author_name},
+            # 统一日期字段，兼容下游多字段探测
+            "created_at": committed,
+            "committed_date": committed,
+            "commit_date": committed,
+            "authored_date": authored,
+            "stats": stats,
+            "web_url": web_url,
+            "html_url": web_url,
+        }
+
+    @staticmethod
+    def _to_iso(date_str, end_of_day=False):
+        """日期参数规范化为 ISO 8601（YYYY-MM-DD 补全时分秒 +08:00）"""
+        if not date_str:
+            return None
+        s = str(date_str).strip()
+        if len(s) == 10:
+            return f"{s}T{'23:59:59' if end_of_day else '00:00:00'}+08:00"
+        return s.replace(" ", "T") if " " in s and "T" not in s else s
+
+    def _fetch_window(self, url, ref_name, since, until):
+        """拉取单个时间窗内的全部 commit（云效单窗最多返回 100 条，按页拉完）"""
+        window = []
         page = 1
         per_page = 50
-        
         while True:
-            params = {"limit": per_page, "sha": branch, "page": page}
-            resp = self.session.get(
-                f"{self.base_url}/api/v1/repos/{GITEA_PROJECT}/commits",
-                params=params, timeout=15,
-            )
+            params = {"refName": ref_name, "page": page, "perPage": per_page}
+            if since:
+                params["since"] = since
+            if until:
+                params["until"] = until
+            resp = self.session.get(url, params=params, timeout=20)
             resp.raise_for_status()
-            commits = resp.json()
-            
-            if not commits:
+            raw = resp.json()
+            if not raw:
                 break
-            
-            all_commits.extend(commits)
-            logger.info(f"获取 Gitea commits: 第 {page} 页，{len(commits)} 条，总计 {len(all_commits)} 条")
-            
-            # 如果返回的 commits 少于 per_page，说明已经是最后一页
-            if len(commits) < per_page:
+            window.extend(raw)
+            logger.info(f"获取 Codeup commits: 窗口 until={until or '最新'} 第 {page} 页，{len(raw)} 条")
+            # 注意：云效的 X-Next-Page 在最后一页仍可能返回当前页码，不能作为终止依据；
+            # 用 X-Total-Pages 与实际返回条数判断
+            if len(raw) < per_page:
                 break
-            
+            try:
+                total_pages = int(resp.headers.get("x-total-pages") or 0)
+            except (TypeError, ValueError):
+                total_pages = 0
+            if total_pages and page >= total_pages:
+                break
             page += 1
-        
-        logger.info(f"Gitea commits 获取完成，共 {len(all_commits)} 条")
+        return window
+
+    def _enrich_stats(self, commits):
+        """列表接口不返回增删行数，按需并发调详情接口补齐（带缓存）"""
+        missing = [c for c in commits if not c.get("stats") and c.get("sha")]
+        if not missing:
+            return
+        missing = missing[:CODEUP_STATS_MAX]
+        detail_url = f"{self.base_url}/oapi/v1/codeup/repositories/{CODEUP_REPOSITORY_ID}/commits"
+        headers = dict(self.session.headers)
+        local = threading.local()
+
+        def get_session():
+            # 每个线程复用一个 Session，保持长连接减少握手开销
+            s = getattr(local, "session", None)
+            if s is None:
+                s = requests.Session()
+                s.headers.update(headers)
+                local.session = s
+            return s
+
+        def fetch(c):
+            sha = c["sha"]
+            if sha in _CODEUP_STATS_CACHE:
+                stats = _CODEUP_STATS_CACHE[sha]
+            else:
+                stats = {}
+                try:
+                    resp = get_session().get(f"{detail_url}/{sha}", timeout=15)
+                    if resp.status_code == 200:
+                        stats = resp.json().get("stats") or {}
+                except Exception as e:
+                    logger.warning(f"获取 commit {sha[:8]} stats 失败: {e}")
+                _CODEUP_STATS_CACHE[sha] = stats
+            c["stats"] = stats
+            if isinstance(c.get("commit"), dict):
+                c["commit"]["stats"] = stats
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=CODEUP_STATS_WORKERS) as ex:
+            list(ex.map(fetch, missing))
+        logger.info(f"已补齐 {len(missing)} 条 commit 的 stats")
+
+    @retry_on_fail()
+    def get_commits(self, branch=None, since=None, until=None):
+        """获取 commit 列表（云效 OpenAPI ListCommits）
+        云效单次查询最多返回 100 条，超出时按最旧提交时间用 until 向更早回溯，拉全量；
+        since/until 可传入日期范围（YYYY-MM-DD 或 ISO 8601）缩小获取范围。"""
+        url = self._commits_url()
+        ref_name = branch or CODEUP_DEFAULT_BRANCH
+        since_iso = self._to_iso(since, end_of_day=False)
+        until_iso = self._to_iso(until, end_of_day=True)
+
+        all_commits = []
+        seen = set()
+        window_until = until_iso
+
+        for _ in range(40):  # 最多回溯 40 个时间窗（约 4000 条），防止异常死循环
+            window_raw = self._fetch_window(url, ref_name, since_iso, window_until)
+            added = 0
+            for c in window_raw:
+                cid = c.get("id") or c.get("sha")
+                if cid and cid in seen:
+                    continue
+                if cid:
+                    seen.add(cid)
+                all_commits.append(self._normalize_commit(c))
+                added += 1
+            logger.info(
+                f"Codeup 时间窗 until={window_until or '最新'}：{len(window_raw)} 条，"
+                f"新增 {added} 条，累计 {len(all_commits)} 条"
+            )
+
+            # 本窗未满 100 条说明已到历史尽头；无新增说明无法继续回溯
+            if len(window_raw) < 100 or added == 0:
+                break
+            dates = [c.get("committedDate") or c.get("authoredDate") for c in window_raw]
+            dates = [d for d in dates if d]
+            if not dates:
+                break
+            oldest = min(dates)
+            if window_until and oldest >= window_until:
+                break
+            window_until = oldest
+
+        all_commits.sort(key=lambda c: c.get("created_at") or "", reverse=True)
+        if CODEUP_FETCH_STATS:
+            self._enrich_stats(all_commits)
+        logger.info(f"Codeup commits 获取完成，共 {len(all_commits)} 条")
         return all_commits
 
     @retry_on_fail()
     def get_branches(self):
-        """获取分支列表（Gitea API v1）"""
+        """获取分支列表（云效 OpenAPI）"""
         resp = self.session.get(
-            f"{self.base_url}/api/v1/repos/{GITEA_PROJECT}/branches",
-            params={"limit": 100}, timeout=10,
+            f"{self.base_url}/oapi/v1/codeup/repositories/{CODEUP_REPOSITORY_ID}/branches",
+            params={"page": 1, "perPage": 100}, timeout=15,
         )
         resp.raise_for_status()
         return resp.json()
@@ -763,7 +895,7 @@ class ZenTaoClient:
 class QualityDataService:
     """聚合 Gitea + 禅道 数据，输出仪表盘所需结构"""
     def __init__(self):
-        self.gitea = GiteaClient()
+        self.codeup = CodeupClient()
         self.gitea_middleware = GiteaClientMiddleware()
         self.gitea_pc = GiteaClientPC()
         self.zentao = ZenTaoClient()
@@ -821,12 +953,12 @@ class QualityDataService:
             }
 
     def _real_data(self, build_name=None, project=None, start_date=None, end_date=None, branch="main"):
-        # Gitea RobotController 数据
+        # 云效 Codeup software-team 数据（原 RobotController）
         if project == "robot":
-            commits_rc = self.gitea.get_commits(branch=branch)
+            commits_rc = self.codeup.get_commits(branch=branch, since=start_date, until=end_date)
             commits_mw = []
             commits_pc = []
-            logger.info(f"仅获取 RobotController 仓库数据 (branch={branch})")
+            logger.info(f"仅获取 software-team 仓库数据 (branch={branch})")
         elif project == "middleware":
             commits_rc = []
             commits_mw = self.gitea_middleware.get_commits(branch=branch)
@@ -838,7 +970,7 @@ class QualityDataService:
             commits_pc = self.gitea_pc.get_commits(branch=branch)
             logger.info(f"仅获取 PC 仓库数据 (branch={branch})")
         else:
-            commits_rc = self.gitea.get_commits(branch=branch)
+            commits_rc = self.codeup.get_commits(branch=branch, since=start_date, until=end_date)
             commits_mw = self.gitea_middleware.get_commits(branch=branch)
             commits_pc = self.gitea_pc.get_commits(branch=branch)
             logger.info(f"获取三个仓库数据 (branch={branch})")
@@ -846,7 +978,7 @@ class QualityDataService:
         # 为每个 commit 添加 project 标识
         for c in commits_rc:
             c["_project"] = "robot"
-            c["_repo"] = GITEA_PROJECT
+            c["_repo"] = CODEUP_PROJECT
         for c in commits_mw:
             c["_project"] = "middleware"
             c["_repo"] = GITEA_PROJECT_MIDDLEWARE
@@ -1003,7 +1135,7 @@ class QualityDataService:
             # 尝试获取 commit 日期
             date = None
             commit_obj = c.get("commit", {})
-            for key in ["commit_date", "created", "committed_date", "created_at", "date"]:
+            for key in ["commit_date", "created", "committed_date", "created_at", "committedDate", "authoredDate", "date"]:
                 date = str(commit_obj.get(key, "") or c.get(key, ""))[:10]
                 if date and len(date) >= 10:
                     break
@@ -1027,7 +1159,7 @@ class QualityDataService:
         for c in commits:
             # 尝试多种日期字段名
             date = None
-            for key in ["commit_date", "created", "committed_date", "created_at", "date"]:
+            for key in ["commit_date", "created", "committed_date", "created_at", "committedDate", "authoredDate", "date"]:
                 date = str(c.get("commit", {}).get(key, "") or c.get(key, ""))[:10]
                 if date and len(date) >= 10:
                     break
@@ -1136,7 +1268,7 @@ class QualityDataService:
         }
 
     def _calc_heatmap(self, commits, bugs, project=None):
-        """Commit 列表（带 Gitea 链接）"""
+        """Commit 列表（带回链）"""
         logger.info(f"_calc_heatmap called with {len(commits)} commits, project={project}")
         GITEA_BASE_URL = GITEA_URL
         
@@ -1146,7 +1278,7 @@ class QualityDataService:
             
             # 优先根据 project 参数识别
             if project == "robot":
-                return "RobotController"
+                return "software-team"
             elif project == "middleware":
                 return "Middleware"
             elif project == "pc":
@@ -1156,7 +1288,7 @@ class QualityDataService:
             if commit_data and commit_data.get("_project"):
                 p = commit_data.get("_project")
                 if p == "robot":
-                    return "RobotController"
+                    return "software-team"
                 elif p == "middleware":
                     return "Middleware"
                 elif p == "pc":
@@ -1168,8 +1300,8 @@ class QualityDataService:
             if commit_data:
                 # 尝试从 URL 或其他字段识别
                 full_url = str(commit_data.get("html_url", ""))
-                if "RobotController_V2" in full_url or "robot" in msg_lower:
-                    return "RobotController"
+                if "software-team" in full_url or "robot" in msg_lower:
+                    return "software-team"
                 elif "middleware" in full_url or "middleware" in msg_lower:
                     return "Middleware"
                 elif "RobotSoftware_PC" in full_url or "pc" in msg_lower:
@@ -1177,7 +1309,7 @@ class QualityDataService:
             
             # 默认根据文件路径识别
             if "src/" in commit_msg or "src" in msg_lower:
-                return "RobotController"
+                return "software-team"
             elif "middleware" in msg_lower:
                 return "Middleware"
             elif "pc" in msg_lower:
@@ -1196,12 +1328,11 @@ class QualityDataService:
             # 识别模块
             mod = identify_module(full_msg, c)
             
-            # 获取 Gitea 项目路径（优先使用 commit 中的 _repo）
-            repo_path = c.get("_repo", GITEA_PROJECT)
-            
-            # 构建 Gitea commit 链接
-            # Gitea URL 格式: http://host/user/repo/commit/SHA
-            commit_url = f"{GITEA_BASE_URL}/{repo_path}/commit/{sha}"
+            # 获取仓库路径（优先使用 commit 中的 _repo）
+            repo_path = c.get("_repo", CODEUP_PROJECT)
+
+            # 构建 commit 链接：云效返回的 webUrl 优先，Gitea 仓库按原格式拼接
+            commit_url = c.get("web_url") or c.get("webUrl") or f"{GITEA_BASE_URL}/{repo_path}/commit/{sha}"
             
             # 获取作者信息
             author = "unknown"
@@ -1212,7 +1343,7 @@ class QualityDataService:
             # 获取提交日期
             # 尝试多种日期字段
             commit_date = ""
-            for key in ["created_at", "committed_date", "commit_date", "created", "date"]:
+            for key in ["created_at", "committed_date", "commit_date", "committedDate", "authoredDate", "created", "date"]:
                 date_val = c.get(key) or commit_obj.get(key) or ""
                 if date_val:
                     commit_date = str(date_val)[:10]
@@ -1255,7 +1386,7 @@ class QualityDataService:
         default_module = "未分类"
         if project and project != "all":
             project_names = {
-                "robot": "RobotController",
+                "robot": "software-team",
                 "middleware": "Middleware",
                 "pc": "PC",
             }
@@ -1786,7 +1917,7 @@ def health():
     return jsonify({
         "status": "ok",
         "timestamp": datetime.now().isoformat(),
-        "services": {"gitea": GITEA_URL, "zentao": DB_CONFIG["host"]},
+        "services": {"codeup": CODEUP_URL, "gitea": GITEA_URL, "zentao": DB_CONFIG["host"]},
     })
 
 
@@ -1877,5 +2008,5 @@ def refresh_data():
 # ============================================================
 if __name__ == "__main__":
     logger.info("启动质量仪表盘 | 强制使用真实数据")
-    logger.info(f"Gitea: {GITEA_URL} | 禅道: {DB_CONFIG['host']}")
+    logger.info(f"Codeup: {CODEUP_URL} | Gitea: {GITEA_URL} | 禅道: {DB_CONFIG['host']}")
     app.run(host="0.0.0.0", port=5000, debug=True)

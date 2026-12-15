@@ -82,7 +82,8 @@ python server.py
 
 | 服务 | 地址 | 说明 |
 |------|------|------|
-| **Gitea (Git)** | http://192.168.10.215:3001 | RobotController_V2 仓库 |
+| **云效 Codeup (Git)** | https://fiveages-cn-beijing.devops.aliyuncs.com | software-team 仓库（原 RobotController_V2） |
+| **Gitea (Git)** | http://192.168.10.215:3001 | Middleware / RobotSoftware_PC 仓库 |
 | **禅道数据库** | MySQL 192.168.10.31:3306 | 数据库: `zentao`, 用户: `root` |
 
 ### 修改数据源配置
@@ -90,9 +91,16 @@ python server.py
 编辑 `server.py` 开头的配置区:
 
 ```python
-# Gitea 配置
+# 云效 Codeup 配置（原 RobotController_V2 仓库已迁至此）
+CODEUP_URL = "https://fiveages-cn-beijing.devops.aliyuncs.com"
+CODEUP_PROJECT = "software-team/software-team"
+CODEUP_REPOSITORY_ID = "software-team%2Fsoftware-team"
+CODEUP_ORG_ID = ""                        # Region 站留空；中心站填写组织 ID
+CODEUP_TOKEN = "pt-xxxxxxxxxxxxxxxx"      # 云效个人访问令牌
+CODEUP_DEFAULT_BRANCH = "main"
+
+# Gitea 配置（Middleware / PC 仓库仍使用 Gitea）
 GITEA_URL = "http://192.168.10.215:3001"
-GITEA_PROJECT = "RobotController_V2/robot-controller_v2"
 
 # 禅道数据库配置
 DB_CONFIG = {
@@ -331,9 +339,14 @@ pip install flask-cors
 
 ### v1.0 (2026-07-01)
 - 初始版本发布
-- 支持多项目（RobotController/Middleware/PC）
-- 集成 Gitea + 禅道数据源
+- 支持多项目（software-team/Middleware/PC）
+- 集成云效 Codeup（software-team，原 RobotController_V2）+ Gitea（Middleware/PC）+ 禅道数据源
 - 11项KPI指标 + 11张可视化图表
+
+### 仓库迁移更新
+- RobotController_V2 仓库从 Gitea 迁移至云效 Codeup（`codeup/software-team/software-team`）
+- 原 `GiteaClient` 替换为 `CodeupClient`（云效 OpenAPI `x-yunxiao-token` 认证，自动翻页）
+- 前端下拉框/图表模块名同步更新为 `software-team`
 
 ---
 

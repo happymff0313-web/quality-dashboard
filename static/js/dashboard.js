@@ -759,7 +759,7 @@
         // 如果选择了特定项目，进行筛选
         if (project && project !== "all") {
             if (project === "robot") {
-                commits = commits.filter(function(c) { return c.module === "RobotController"; });
+                commits = commits.filter(function(c) { return c.module === "software-team"; });
             } else if (project === "middleware") {
                 commits = commits.filter(function(c) { return c.module === "Middleware"; });
             } else if (project === "pc") {
@@ -784,7 +784,7 @@
         var defaultModuleName = "未分类";
         if (currentProject && currentProject !== "all") {
             var projectNames = {
-                "robot": "RobotController",
+                "robot": "software-team",
                 "middleware": "Middleware",
                 "pc": "PC"
             };
@@ -903,7 +903,7 @@
         var defaultModuleName = "未分类";
         if (currentProject && currentProject !== "all") {
             var projectNames = {
-                "robot": "RobotController",
+                "robot": "software-team",
                 "middleware": "Middleware",
                 "pc": "PC"
             };
@@ -941,7 +941,7 @@
         var defaultModuleName = "未分类";
         if (currentProject && currentProject !== "all") {
             var projectNames = {
-                "robot": "RobotController",
+                "robot": "software-team",
                 "middleware": "Middleware",
                 "pc": "PC"
             };
